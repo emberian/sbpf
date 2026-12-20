@@ -71,6 +71,7 @@ const HOST_REGIONS_UNCHANGED: u32 = 1 << 31;
 
 const EXT_REGION_WRITABLE: u32 = 1 << 0;
 const EXT_REGION_COW: u32 = 1 << 1;
+const EXT_REGION_GROWABLE: u32 = 1 << 2;
 
 const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
 const HOST_FLAG_QUICK: u32 = 1 << 1;
@@ -743,6 +744,7 @@ fn fill_canonical(
         || !stack.host_buffer().is_mutable()
         || !heap.host_buffer().is_mutable()
         || !input.host_buffer().is_mutable()
+        || input.access_violation_handler_payload.is_some()
         || stack.len().max(heap.len()).max(input.len()) > ebpf::MM_REGION_SIZE as usize
     {
         return false;
@@ -844,7 +846,8 @@ fn fill_regions<const N: usize>(
             return None;
         }
         let writable = hb.is_mutable();
-        let cow = !writable && r.access_violation_handler_payload.is_some();
+        let has_payload = r.access_violation_handler_payload.is_some();
+        let cow = !writable && has_payload;
         has_cow |= cow;
         // The mapping guarantees disjoint ranges. The flat guard checks the
         // header's exact length; later accounts keep their original indices.
@@ -886,8 +889,9 @@ fn fill_regions<const N: usize>(
                     *l = len;
                     *wp = ptr;
                     *wl = if writable { len } else { 0 };
-                    // Pending COW needs a descriptor for stores as well as a flat read view.
-                    if !cow {
+                    // Pending COW or growable direct-mapping accounts need a descriptor
+                    // for out-of-length/COW stores as well as a flat read/write view.
+                    if !has_payload {
                         continue;
                     }
                 }
@@ -899,7 +903,7 @@ fn fill_regions<const N: usize>(
             len,
             host_ptr: ptr,
             flags: if writable {
-                EXT_REGION_WRITABLE
+                EXT_REGION_WRITABLE | if has_payload { EXT_REGION_GROWABLE } else { 0 }
             } else if cow {
                 EXT_REGION_COW
             } else {

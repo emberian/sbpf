@@ -238,3 +238,87 @@ fn trjitt_inline_mem() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires TRJITT_LIB with TRJITT_EXT_REGION_GROWABLE support"]
+fn trjitt_direct_mapping_growable_store() {
+    use solana_sbpf::test_utils::run_program;
+    use std::{cell::RefCell, rc::Rc};
+
+    let loader = Arc::new(BuiltinProgram::new_loader(Config {
+        enabled_sbpf_versions: SBPFVersion::V3..=SBPFVersion::V3,
+        ..Config::default()
+    }));
+
+    for mode in [Full, Quick, Compact, Lazy] {
+        // Positive test: account starts writable at 8 B inside a 16 B reserved backing buffer;
+        // store at +0 hits in-bounds writable fast path, store at +8 triggers EXT_REGION_GROWABLE
+        // callback to expand region to 16 B and succeeds!
+        let grow_ok = assemble(
+            "stxdw [r1+0], r1\nmov64 r2, 0x11223344\nstxdw [r1+8], r2\nldxdw r0, [r1+8]\nexit",
+            loader.clone(),
+        )
+        .unwrap();
+        grow_ok.verify::<RequisiteVerifier>().unwrap();
+        grow_ok.jit_compile_trjitt_with_mode(mode).unwrap();
+
+        let backing = Rc::new(RefCell::new([0u8; 16]));
+        let mut region = MemoryRegion::new(&raw mut backing.borrow_mut()[..8], ebpf::MM_INPUT_START);
+        region.access_violation_handler_payload = Some(0);
+        let copy = backing.clone();
+        let mut ctx = TestContextObject::new(100);
+        let mut exec_mode = ExecutionMode::Jit;
+        let res = run_program(
+            &grow_ok,
+            &mut ctx,
+            vec![region],
+            Some(Box::new(move |_, reg, _, _, vaddr, len| {
+                let end = vaddr.saturating_sub(ebpf::MM_INPUT_START).saturating_add(len);
+                if end <= 16 {
+                    // SAFETY: `copy` outlives the mapping in `run_program`.
+                    unsafe { reg.redirect(&raw mut copy.borrow_mut()[..16]) };
+                }
+            })),
+            &mut exec_mode,
+        )
+        .result;
+        assert_eq!(res.unwrap(), 0x11223344, "mode={:?}", mode);
+
+        // Negative test: store at +24 exceeds the 16 B reservation; handler leaves region at 8 B,
+        // and native JIT must fault cleanly with AccessViolation (never looping!).
+        let grow_fail = assemble(
+            "mov64 r2, 99\nstxdw [r1+24], r2\nmov64 r0, 1\nexit",
+            loader.clone(),
+        )
+        .unwrap();
+        grow_fail.verify::<RequisiteVerifier>().unwrap();
+        grow_fail.jit_compile_trjitt_with_mode(mode).unwrap();
+
+        let backing2 = Rc::new(RefCell::new([0u8; 16]));
+        let mut region2 =
+            MemoryRegion::new(&raw mut backing2.borrow_mut()[..8], ebpf::MM_INPUT_START);
+        region2.access_violation_handler_payload = Some(0);
+        let copy2 = backing2.clone();
+        let mut ctx2 = TestContextObject::new(100);
+        let mut exec_mode2 = ExecutionMode::Jit;
+        let res_fail = run_program(
+            &grow_fail,
+            &mut ctx2,
+            vec![region2],
+            Some(Box::new(move |_, reg, _, _, vaddr, len| {
+                let end = vaddr.saturating_sub(ebpf::MM_INPUT_START).saturating_add(len);
+                if end <= 16 {
+                    unsafe { reg.redirect(&raw mut copy2.borrow_mut()[..16]) };
+                }
+            })),
+            &mut exec_mode2,
+        )
+        .result;
+        assert!(
+            matches!(res_fail, ProgramResult::Err(EbpfError::AccessViolation(..))),
+            "expected AccessViolation for out-of-reservation store in mode={:?}, got {:?}",
+            mode,
+            res_fail
+        );
+    }
+}
