@@ -60,6 +60,8 @@ const FAULT_STACK_GAP_AV: u32 = 3;
 const FAULT_DIV_BY_ZERO: u32 = 4;
 const FAULT_DIV_OVERFLOW: u32 = 5;
 const FAULT_UNSUPPORTED_INSN: u32 = 6;
+// One-shot success hint in fault_kind, consumed by the x64 syscall stub.
+const HOST_REGIONS_UNCHANGED: u32 = 1 << 31;
 
 const EXT_REGION_WRITABLE: u32 = 1 << 0;
 const EXT_REGION_COW: u32 = 1 << 1;
@@ -491,8 +493,8 @@ fn fill_canonical(
 /// from `mapping`. Returns `None` on an invalid native address and `Some(true)` iff any mapped region is a pending read-only COW region
 /// (`!writable && access_violation_handler_payload.is_some()`).
 ///
-/// Unique non-COW regions aligned at their canonical 4 GiB slot bases populate the fast flat
-/// slots (`rodata`, `stack`, `heap`, `input`). Any non-contiguous subregions (`direct_mapping`),
+/// Canonical regions and the first non-COW input header populate the fast flat
+/// slots (`rodata`, `stack`, `heap`, `input`). Remaining subregions (`direct_mapping`),
 /// slots >= 5, non-base regions, or pending read-only COW regions are marshaled into
 /// `ext_regions` without collapsing `>= MM_INPUT_START` into a single buffer.
 ///
@@ -560,7 +562,9 @@ fn fill_regions<const N: usize>(
         let writable = hb.is_mutable();
         let cow = !writable && r.access_violation_handler_payload.is_some();
         has_cow |= cow;
-        if unique {
+        // The mapping guarantees disjoint ranges. The flat guard checks the
+        // header's exact length; later accounts keep their original indices.
+        if unique || (start == ebpf::MM_INPUT_START && !cow) {
             if slot == ro_slot
                 && !writable
                 && !cow
@@ -652,11 +656,12 @@ struct TrampolineState<'a, 'b, C: ContextObject, const N: usize> {
 impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
     /// A syscall may replace arbitrary regions. Recheck redirected buffers before
     /// resuming native code, but leave the descriptors alone on an unchanged epoch.
-    fn refresh(&mut self, ctx: &mut TrjittNativeCtx) -> bool {
+    /// Returns whether the mapping is unchanged, or None on validation failure.
+    fn refresh(&mut self, ctx: &mut TrjittNativeCtx) -> Option<bool> {
         let mapping = self.vm.memory();
         let version = mapping.version();
         if version == self.mapping_version {
-            return true;
+            return Some(true);
         }
         if fill_regions(
             ctx,
@@ -669,10 +674,10 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
         {
             self.pending = Some(EbpfError::JitNotCompiled);
             ctx.exit_code = EXIT_ACCESS_VIOLATION;
-            return false;
+            return None;
         }
         self.mapping_version = version;
-        true
+        Some(false)
     }
 }
 
@@ -701,7 +706,7 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
         );
         vm.previous_instruction_meter = vm.context().get_remaining();
         ctx.cu = vm.previous_instruction_meter as i64;
-        if !state.refresh(ctx) {
+        if state.refresh(ctx).is_none() {
             return EXIT_ACCESS_VIOLATION as i64;
         }
         return match res {
@@ -734,12 +739,15 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     vm.invoke_function(function);
     vm.due_insn_count = 0;
     ctx.cu = vm.previous_instruction_meter as i64;
-    if !state.refresh(ctx) {
+    let Some(unchanged) = state.refresh(ctx) else {
         return EXIT_ACCESS_VIOLATION as i64;
-    }
+    };
     match &state.vm.program_result {
         ProgramResult::Ok(value) => {
             ctx.regs[0] = *value;
+            if cfg!(target_arch = "x86_64") && state.native && unchanged {
+                ctx.fault_kind = HOST_REGIONS_UNCHANGED;
+            }
             0
         }
         ProgramResult::Err(_) => {
@@ -1169,15 +1177,16 @@ mod tests {
             !has_cow,
             "already-writable accounts must not be marked pending COW"
         );
-        assert_eq!(ext.spill.capacity(), 0, "11 ext regions must stay on stack");
+        assert_eq!(ext.spill.capacity(), 0, "10 ext regions must stay on stack");
         assert_eq!(ctx.rodata_len, ro.len() as u64);
         assert_eq!(ctx.stack_wlen, stack.len() as u64);
         assert_eq!(ctx.heap_wlen, heap.len() as u64);
-        assert_eq!(ctx.input_len, 0);
-        assert_eq!(ctx.ext_regions_count, 11);
-        let slice = ext.as_slice();
-        assert_eq!(slice[0].flags, 0, "input header is read-only");
-        for entry in &slice[1..] {
+        assert_eq!(ctx.input_ptr.cast_const(), hdr.as_ptr());
+        assert_eq!(ctx.input_len, hdr.len() as u64);
+        assert_eq!(ctx.input_wlen, 0);
+        assert_eq!(ctx.ext_regions_count, 10);
+        for (i, entry) in ext.as_slice().iter().enumerate() {
+            assert_eq!(entry.region_index, i as u32 + 4);
             assert_eq!(
                 entry.flags & EXT_REGION_WRITABLE,
                 EXT_REGION_WRITABLE,
@@ -1207,8 +1216,11 @@ mod tests {
             has_cow2,
             "read-only COW accounts must report has_cow = true"
         );
-        assert_eq!(ctx.ext_regions_count, 11);
-        for entry in &ext.as_slice()[1..] {
+        assert_eq!(ctx.input_len, hdr.len() as u64);
+        assert_eq!(ctx.input_wlen, 0);
+        assert_eq!(ctx.ext_regions_count, 10);
+        for (i, entry) in ext.as_slice().iter().enumerate() {
+            assert_eq!(entry.region_index, i as u32 + 4);
             assert_eq!(entry.flags & EXT_REGION_WRITABLE, 0);
             assert_eq!(entry.flags & EXT_REGION_COW, EXT_REGION_COW);
         }
