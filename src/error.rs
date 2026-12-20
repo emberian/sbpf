@@ -75,6 +75,14 @@ pub enum EbpfError {
     /// The instruction meter given to the VM exceeds [`MAX_INSTRUCTION_METER`](crate::vm::MAX_INSTRUCTION_METER)
     #[error("instruction meter of {0} exceeds the maximum of {max}", max = crate::vm::MAX_INSTRUCTION_METER)]
     InstructionMeterTooLarge(u64),
+    /// Requested trjitt option is unavailable or invalid.
+    #[cfg(feature = "trjitt-jit")]
+    #[error("trjitt: {0}")]
+    TrjittConfig(&'static str),
+    /// Native trjitt ELF compiler status, including batch-level failures.
+    #[cfg(feature = "trjitt-jit")]
+    #[error("trjitt ELF compilation failed with status {0}")]
+    TrjittCompile(i64),
 }
 
 impl EbpfError {

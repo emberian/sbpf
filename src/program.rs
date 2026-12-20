@@ -423,7 +423,7 @@ impl JitProgram {
 
     /// Borrow the underlying `trjitt` program if compiled with the `trjitt` backend.
     #[cfg(feature = "trjitt-jit")]
-    pub(crate) fn as_trjitt(&self) -> Option<&crate::trjitt_jit::TrjittJitProgram> {
+    pub fn as_trjitt(&self) -> Option<&crate::trjitt_jit::TrjittJitProgram> {
         match &self.inner {
             JitProgramInner::Trjitt(program) => Some(program),
             _ => None,

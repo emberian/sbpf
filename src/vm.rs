@@ -131,6 +131,14 @@ pub struct Config {
     #[cfg(feature = "jit")]
     /// Enable disinfection of immediate values and offsets provided by the user in JIT
     pub sanitize_user_provided_values: bool,
+    /// Native trjitt preset. `TRJITT_OPT_PRESET` overrides this for automatic compilation.
+    #[cfg(feature = "trjitt-jit")]
+    pub trjitt_compile_mode: crate::trjitt_jit::TrjittCompileMode,
+    /// Allow native short memcpy, memset and memcmp on flat mappings. Enable only
+    /// with standard Solana builtins (10 CU through 128 bytes), without tracing,
+    /// custom costs, replay hooks or other observable callback side effects.
+    #[cfg(feature = "trjitt-jit")]
+    pub trjitt_inline_mem: bool,
     /// Use aligned memory mapping
     pub aligned_memory_mapping: bool,
     /// Allowed [SBPFVersion]s
@@ -159,6 +167,10 @@ impl Default for Config {
             noop_instruction_rate: 256,
             #[cfg(feature = "jit")]
             sanitize_user_provided_values: true,
+            #[cfg(feature = "trjitt-jit")]
+            trjitt_compile_mode: crate::trjitt_jit::TrjittCompileMode::Full,
+            #[cfg(feature = "trjitt-jit")]
+            trjitt_inline_mem: false,
             aligned_memory_mapping: false,
             enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V4,
             aligned_region_size: ebpf::MM_REGION_SIZE as usize,

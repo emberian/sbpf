@@ -490,15 +490,30 @@ impl<C: ContextObject> Executable<C> {
     /// Explicitly JIT compile using the trjitt backend (shared library named by `TRJITT_LIB`).
     #[cfg(feature = "trjitt-jit")]
     pub fn jit_compile_trjitt(&self) -> Result<(), EbpfError> {
-        let compiled = Arc::new(JitProgram::from_trjitt(
-            crate::trjitt_jit::TrjittJitProgram::compile(self)?,
-        ));
+        self.install_trjitt(crate::trjitt_jit::TrjittJitProgram::compile(self)?);
+        Ok(())
+    }
+
+    /// Compile the loaded text with an explicit native preset and this loader's registries.
+    #[cfg(feature = "trjitt-jit")]
+    pub fn jit_compile_trjitt_with_mode(
+        &self,
+        mode: crate::trjitt_jit::TrjittCompileMode,
+    ) -> Result<(), EbpfError> {
+        self.install_trjitt(crate::trjitt_jit::TrjittJitProgram::compile_with_mode(
+            self, mode,
+        )?);
+        Ok(())
+    }
+
+    #[cfg(feature = "trjitt-jit")]
+    pub(crate) fn install_trjitt(&self, program: crate::trjitt_jit::TrjittJitProgram) {
+        let compiled = Arc::new(JitProgram::from_trjitt(program));
         let mut guard = self
             .compiled_program
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(compiled);
-        Ok(())
     }
 
     /// Explicitly JIT compile using the `lean-svm-jit` eager x86-64 backend.

@@ -11,6 +11,12 @@
 //!   for libraries predating the accessor;
 //! - `trjitt_host_free(prog)`.
 //!
+//! Use [`Executable::jit_compile_trjitt_with_mode`] for a loaded program, or
+//! [`Executable::from_elf_trjitt`] and [`compile_trjitt_batch`] with original ELF bytes.
+//! [`Executable::jit_compile_trjitt`] reads `TRJITT_OPT_PRESET` (full, quick, tiered,
+//! auto) before consulting [`Config::trjitt_compile_mode`](crate::vm::Config::trjitt_compile_mode).
+//! Short memory syscalls require explicit [opt-in](crate::vm::Config::trjitt_inline_mem).
+//!
 //! There is no silent fallback: selecting this backend without a loadable `TRJITT_LIB` panics.
 //!
 //! # Native ABI (`include/trjitt_host.h`, `sizeof(TrjittNativeCtx) == 0x118`)
@@ -30,14 +36,14 @@
 
 use std::convert::TryFrom;
 use std::ffi::{c_void, CString};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     ebpf,
     elf::Executable,
     error::{EbpfError, ProgramResult, StableResult},
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
-    program::{BuiltinFunction, SBPFVersion},
+    program::{BuiltinFunction, BuiltinProgram, SBPFVersion},
     vm::{ContextObject, EbpfVm},
 };
 
@@ -67,6 +73,43 @@ const EXT_REGION_WRITABLE: u32 = 1 << 0;
 const EXT_REGION_COW: u32 = 1 << 1;
 
 const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
+const HOST_FLAG_QUICK: u32 = 1 << 1;
+const HOST_FLAG_TIERED: u32 = 1 << 2;
+
+/// Native compilation policy. Discriminants are LEAN_SVM_MODE_* from lean_svm_jit.h.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrjittCompileMode {
+    /// Optimize fully before the first execution.
+    #[default]
+    Full = 0,
+    /// Compile quickly and retain the initial mapping.
+    Quick = 2,
+    /// Start quick and attempt synchronous full compilation on invocation eight.
+    Tiered = 3,
+}
+
+impl TrjittCompileMode {
+    fn configured(self, preset: Result<&str, &std::env::VarError>) -> Result<Self, EbpfError> {
+        match preset {
+            Err(std::env::VarError::NotPresent) => Ok(self),
+            Ok("full") => Ok(Self::Full),
+            Ok("quick") => Ok(Self::Quick),
+            Ok("tiered" | "auto") => Ok(Self::Tiered),
+            _ => Err(EbpfError::TrjittConfig(
+                "expected TRJITT_OPT_PRESET=full, quick, tiered or auto",
+            )),
+        }
+    }
+
+    fn host_flags(self) -> u32 {
+        match self {
+            Self::Full => 0,
+            Self::Quick => HOST_FLAG_QUICK,
+            Self::Tiered => HOST_FLAG_TIERED,
+        }
+    }
+}
 
 /// `struct TrjittExtRegion` from `include/trjitt_host.h` (`0x20` bytes).
 #[repr(C)]
@@ -245,6 +288,43 @@ type ExecFn = unsafe extern "C" fn(*const TrjittHostProgram, *mut TrjittNativeCt
 type FreeFn = unsafe extern "C" fn(*mut TrjittHostProgram);
 type CtxSizeFn = unsafe extern "C" fn() -> u64;
 
+// The ELF API owns relocated data and uses distinct execution and release functions.
+#[repr(C)]
+struct LeanSvmCompiledProgram {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct LeanSvmJitBatchItem {
+    elf: *const u8,
+    elf_len: u64,
+    mode: TrjittCompileMode,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct LeanSvmJitBatchResult {
+    status: i64,
+    program: *mut LeanSvmCompiledProgram,
+}
+
+const _: () = assert!(std::mem::size_of::<LeanSvmJitBatchItem>() == 24);
+const _: () = assert!(std::mem::offset_of!(LeanSvmJitBatchItem, mode) == 16);
+const _: () = assert!(std::mem::size_of::<LeanSvmJitBatchResult>() == 16);
+const _: () = assert!(std::mem::offset_of!(LeanSvmJitBatchResult, program) == 8);
+
+type CompileElf = unsafe extern "C" fn(*const u8, u64, *mut *mut LeanSvmCompiledProgram) -> i64;
+type CompileMode =
+    unsafe extern "C" fn(*const u8, u64, u32, *mut *mut LeanSvmCompiledProgram) -> i64;
+type CompileBatch =
+    unsafe extern "C" fn(*const LeanSvmJitBatchItem, usize, *mut LeanSvmJitBatchResult) -> i64;
+type ExecElf = unsafe extern "C" fn(*const LeanSvmCompiledProgram, *mut TrjittNativeCtx) -> i64;
+type FreeElf = unsafe extern "C" fn(*mut LeanSvmCompiledProgram);
+type ElfCode = unsafe extern "C" fn(*const LeanSvmCompiledProgram, *mut u64) -> *const u8;
+type ElfCodeLen = unsafe extern "C" fn(*const LeanSvmCompiledProgram) -> u64;
+type ActivePreset = unsafe extern "C" fn(*const TrjittHostProgram) -> i32;
+type EnableInlineMem = unsafe extern "C" fn(*mut TrjittNativeCtx) -> libc::c_int;
+
 struct TrjittLib {
     compile_with_registries: CompileWithRegistriesFn,
     code_len: CodeLenFn,
@@ -253,6 +333,15 @@ struct TrjittLib {
     get_entry: Option<GetEntry>,
     exec_semantics: Option<ExecFn>,
     free: FreeFn,
+    active_preset: Option<ActivePreset>,
+    enable_inline_mem: Option<EnableInlineMem>,
+    compile_elf: Option<CompileElf>,
+    compile_mode: Option<CompileMode>,
+    compile_batch: Option<CompileBatch>,
+    exec_elf: Option<ExecElf>,
+    free_elf: Option<FreeElf>,
+    elf_code: Option<ElfCode>,
+    elf_code_len: Option<ElfCodeLen>,
 }
 
 static LIB: OnceLock<TrjittLib> = OnceLock::new();
@@ -345,6 +434,15 @@ fn lib() -> &'static TrjittLib {
                 get_entry: opt_sym(handle, "trjitt_host_fn_ptr"),
                 exec_semantics: opt_sym(handle, "trjitt_host_exec_semantics"),
                 free: sym(handle, "trjitt_host_free", &path),
+                active_preset: opt_sym(handle, "trjitt_host_active_preset"),
+                enable_inline_mem: opt_sym(handle, "trjitt_host_enable_inline_mem"),
+                compile_elf: opt_sym(handle, "lean_svm_jit_compile_program"),
+                compile_mode: opt_sym(handle, "lean_svm_jit_compile_program_with_mode"),
+                compile_batch: opt_sym(handle, "lean_svm_jit_compile_batch_with_mode"),
+                exec_elf: opt_sym(handle, "trjitt_host_exec_program"),
+                free_elf: opt_sym(handle, "lean_svm_jit_free_program"),
+                elf_code: opt_sym(handle, "lean_svm_jit_program_code"),
+                elf_code_len: opt_sym(handle, "lean_svm_jit_program_code_len"),
             }
         }
     })
@@ -362,30 +460,199 @@ fn map_version(ver: SBPFVersion) -> Option<u32> {
     }
 }
 
-/// A program compiled by trjitt to host machine code (or prepared for formal `Sbpf.runFuel`).
-pub struct TrjittJitProgram {
-    prog: *mut TrjittHostProgram,
-    code_ptr: *const u8,
-    code_len: usize,
-    fn_ptr: Option<Entry>,
-    is_semantics: bool,
+const UNSUPPORTED_MODE: EbpfError =
+    EbpfError::TrjittConfig("Quick and Tiered require a mode-aware trjitt library");
+
+impl LeanSvmJitBatchItem {
+    fn new(elf: &[u8], mode: TrjittCompileMode) -> Self {
+        Self {
+            elf: elf.as_ptr(),
+            elf_len: elf.len() as u64,
+            mode,
+        }
+    }
 }
 
-// SAFETY: the compiled program is immutable after compilation and `trjitt_host_exec` only
-// reads it; all per-execution state lives in the caller's `TrjittNativeCtx`.
+// On a partial failure or unwinding, release every output not transferred to a JitProgram.
+impl Drop for LeanSvmJitBatchResult {
+    fn drop(&mut self) {
+        if !self.program.is_null() {
+            // SAFETY: compile calls require the paired deallocator before entry.
+            unsafe { (lib().free_elf.unwrap())(self.program) }
+        }
+    }
+}
+
+impl LeanSvmJitBatchResult {
+    fn install<C: ContextObject>(
+        mut self,
+        elf: &[u8],
+        mode: TrjittCompileMode,
+        loader: Arc<BuiltinProgram<C>>,
+    ) -> Result<Executable<C>, EbpfError> {
+        if self.status != 0 {
+            return Err(EbpfError::TrjittCompile(self.status));
+        }
+        if self.program.is_null() {
+            return Err(EbpfError::JitNotCompiled);
+        }
+        let executable = Executable::from_elf(elf, loader)?;
+        let lib = lib();
+        let mut len = 0;
+        // SAFETY: the initial mapping is retained even after promotion.
+        let code_ptr = unsafe {
+            if let Some(code) = lib.elf_code {
+                code(self.program, &mut len)
+            } else {
+                if let Some(code_len) = lib.elf_code_len {
+                    len = code_len(self.program);
+                }
+                std::ptr::null()
+            }
+        };
+        executable.install_trjitt(TrjittJitProgram {
+            handle: Handle::Elf {
+                exec: lib.exec_elf.unwrap(),
+                free: lib.free_elf.unwrap(),
+                prog: std::mem::take(&mut self.program),
+            },
+            code_ptr,
+            code_len: len as usize,
+            mode: Some(mode),
+            inline_mem: inline_mem_for(&executable),
+        });
+        Ok(executable)
+    }
+}
+
+// The ELF ABI fixes these parameters. Custom stack policies need the registry ABI.
+fn use_elf_abi<C: ContextObject>(loader: &BuiltinProgram<C>) -> bool {
+    let config = loader.get_config();
+    config.max_call_depth == 64
+        && config.stack_frame_size == 4096
+        && lib().exec_elf.is_some()
+        && lib().free_elf.is_some()
+}
+
+impl<C: ContextObject> Executable<C> {
+    /// Load and compile an original ELF with an explicit native preset. The ELF ABI
+    /// performs relocation in trjitt. Custom stack settings and libraries predating
+    /// host execution of ELF handles use the registry-aware text compiler.
+    /// As with `from_elf`, apply the loader's verification policy before execution.
+    pub fn from_elf_trjitt(
+        elf: &[u8],
+        loader: Arc<BuiltinProgram<C>>,
+        mode: TrjittCompileMode,
+    ) -> Result<Self, EbpfError> {
+        let lib = lib();
+        if lib.compile_mode.is_none() && mode != TrjittCompileMode::Full {
+            return Err(UNSUPPORTED_MODE);
+        }
+        if !use_elf_abi(&loader) {
+            let exe = Self::from_elf(elf, loader)?;
+            exe.jit_compile_trjitt_with_mode(mode)?;
+            return Ok(exe);
+        }
+        let mut result = LeanSvmJitBatchResult::default();
+        // SAFETY: the input and output are live and disjoint for this call.
+        result.status = unsafe {
+            if let Some(compile) = lib.compile_mode {
+                compile(
+                    elf.as_ptr(),
+                    elf.len() as u64,
+                    mode as u32,
+                    &mut result.program,
+                )
+            } else {
+                let legacy = lib.compile_elf.ok_or(EbpfError::TrjittConfig(
+                    "missing lean_svm_jit_compile_program",
+                ))?;
+                legacy(elf.as_ptr(), elf.len() as u64, &mut result.program)
+            }
+        };
+        result.install(elf, mode, loader)
+    }
+}
+
+/// Precompile original ELF images on Lean's worker pool, in input order.
+/// The outer error reports a failed batch call. Each inner result is independent.
+/// Keep successful executables in the caller's cache and verify them as for
+/// [`Executable::from_elf`]. A missing batch export or custom stack policy
+/// uses [`Executable::from_elf_trjitt`] per image.
+pub fn compile_trjitt_batch<C: ContextObject>(
+    items: &[(&[u8], TrjittCompileMode)],
+    loader: Arc<BuiltinProgram<C>>,
+) -> Result<Vec<Result<Executable<C>, EbpfError>>, EbpfError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(batch) = lib().compile_batch.filter(|_| use_elf_abi(&loader)) else {
+        return Ok(items
+            .iter()
+            .map(|&(elf, mode)| Executable::from_elf_trjitt(elf, loader.clone(), mode))
+            .collect());
+    };
+    let inputs: Vec<_> = items
+        .iter()
+        .map(|&(elf, mode)| LeanSvmJitBatchItem::new(elf, mode))
+        .collect();
+    let mut outputs = Vec::with_capacity(items.len());
+    outputs.resize_with(items.len(), LeanSvmJitBatchResult::default);
+    // SAFETY: disjoint arrays of identical length. All images stay borrowed until
+    // return. On a call-level failure the ABI leaves the zeroed outputs untouched.
+    let status = unsafe { batch(inputs.as_ptr(), inputs.len(), outputs.as_mut_ptr()) };
+    if status != 0 {
+        return Err(EbpfError::TrjittCompile(status));
+    }
+    Ok(outputs
+        .into_iter()
+        .zip(items)
+        .map(|(output, &(elf, mode))| output.install(elf, mode, loader.clone()))
+        .collect())
+}
+
+enum Handle {
+    Host {
+        prog: *mut TrjittHostProgram,
+        entry: Option<Entry>,
+    },
+    Elf {
+        prog: *mut LeanSvmCompiledProgram,
+        exec: ExecElf,
+        free: FreeElf,
+    },
+}
+
+/// A program compiled by trjitt to host machine code (or prepared for formal `Sbpf.runFuel`).
+pub struct TrjittJitProgram {
+    handle: Handle,
+    code_ptr: *const u8,
+    code_len: usize,
+    mode: Option<TrjittCompileMode>,
+    inline_mem: Option<EnableInlineMem>,
+}
+
+// SAFETY: both ABIs publish promotions atomically and retain the original
+// mapping. Execution borrows the handle and each invocation owns its context.
 unsafe impl Send for TrjittJitProgram {}
 unsafe impl Sync for TrjittJitProgram {}
 
 impl Drop for TrjittJitProgram {
     fn drop(&mut self) {
-        // SAFETY: `prog` came from `trjitt_host_compile` and is released exactly once.
-        unsafe { (lib().free)(self.prog) }
+        // SAFETY: each successful compile transfers one handle of the corresponding type.
+        unsafe {
+            match self.handle {
+                Handle::Host { prog, .. } => (lib().free)(prog),
+                Handle::Elf { prog, free, .. } => free(prog),
+            }
+        }
     }
 }
 
 impl std::fmt::Debug for TrjittJitProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrjittJitProgram")
+            .field("mode", &self.mode)
             .field("code_len", &self.code_len)
             .finish()
     }
@@ -511,9 +778,6 @@ fn fill_regions<const N: usize>(
     native: bool,
 ) -> Option<bool> {
     ext_regions.clear();
-    if N == 5 && fill_canonical(ctx, mapping.get_regions(), lower_rodata, native) {
-        return Some(false);
-    }
     ctx.rodata_ptr = std::ptr::null_mut();
     ctx.rodata_len = 0;
     ctx.stack_ptr = std::ptr::null_mut();
@@ -643,11 +907,33 @@ fn fill_regions<const N: usize>(
     Some(has_cow)
 }
 
+// Check the immutable loader once per compilation, not on every VM entry.
+fn inline_mem_for<C: ContextObject>(exe: &Executable<C>) -> Option<EnableInlineMem> {
+    if !exe.get_config().trjitt_inline_mem {
+        return None;
+    }
+    let registry = exe.get_loader().get_function_registry();
+    for name in [b"sol_memcpy_", b"sol_memset_", b"sol_memcmp_"] {
+        registry.lookup_by_key(ebpf::hash_symbol_name(name))?;
+    }
+    lib().enable_inline_mem
+}
+
+// The inline memory ABI reserves user_data for its own leaf entry. The
+// callback receives the original context, so keep Rust state immediately
+// after the C prefix, including for nested VM invocations.
+#[repr(C)]
+struct Invocation {
+    ctx: TrjittNativeCtx,
+    state: *mut c_void,
+}
+
 struct TrampolineState<'a, 'b, C: ContextObject, const N: usize> {
     vm: &'a mut EbpfVm<'b, C>,
     lower_rodata: bool,
     native: bool,
     mapping_version: (u64, u64),
+    elf: bool,
     ext_regions: ExtRegionsBuf<N>,
     /// Error the trampoline decided (unresolved syscall).
     pending: Option<EbpfError>,
@@ -663,6 +949,10 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
         if version == self.mapping_version {
             return Some(true);
         }
+        // A changed mapping revokes the flat-only fast path. fill_regions
+        // replaces the descriptor pointer, including on a return to flat memory.
+        ctx.user_data = std::ptr::null_mut();
+        let ro = (ctx.rodata_ptr, ctx.rodata_len, ctx.rodata_vaddr);
         if fill_regions(
             ctx,
             &mut self.ext_regions,
@@ -676,6 +966,10 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
             ctx.exit_code = EXIT_ACCESS_VIOLATION;
             return None;
         }
+        if self.elf {
+            // trjitt_host_exec_program supplies its own relocated image.
+            (ctx.rodata_ptr, ctx.rodata_len, ctx.rodata_vaddr) = ro;
+        }
         self.mapping_version = version;
         Some(false)
     }
@@ -684,8 +978,10 @@ impl<C: ContextObject, const N: usize> TrampolineState<'_, '_, C, N> {
 unsafe extern "C" fn syscall_trampoline<C: ContextObject, const N: usize>(
     ctx_ptr: *mut TrjittNativeCtx,
 ) -> i64 {
-    let ctx = &mut *ctx_ptr;
-    let state = &mut *ctx.user_data.cast::<TrampolineState<'_, '_, C, N>>();
+    // SAFETY: invoke_sized passes a pointer to the complete repr(C) invocation.
+    let invocation = &mut *ctx_ptr.cast::<Invocation>();
+    let ctx = &mut invocation.ctx;
+    let state = &mut *invocation.state.cast::<TrampolineState<'_, '_, C, N>>();
     let vm = &mut *state.vm;
     // Pending copy-on-write / access-violation handler dispatch (signaled by non-zero
     // `fault_kind` from `trjitt-sem`; normal syscalls always enter with `FAULT_NONE`).
@@ -761,12 +1057,31 @@ impl TrjittJitProgram {
     /// Compile `executable` with trjitt (or prepare formal `Sbpf.runFuel` when
     /// `SBPF_JIT_BACKEND=trjitt-sem`).
     pub fn compile<C: ContextObject>(executable: &Executable<C>) -> Result<Self, EbpfError> {
-        let flags = if semantics_mode_by_env() {
-            HOST_FLAG_EXEC_SEMANTICS
-        } else {
-            0
-        };
-        Self::compile_with_flags(executable, flags)
+        if semantics_mode_by_env() {
+            return Self::compile_semantics(executable);
+        }
+        Self::compile_with_mode(
+            executable,
+            executable
+                .get_config()
+                .trjitt_compile_mode
+                .configured(std::env::var("TRJITT_OPT_PRESET").as_deref())?,
+        )
+    }
+
+    /// Compile already-loaded text with the supplied preset, preserving the loader's
+    /// registries, frame size and depth. The host ABI has no force-full flag, so
+    /// requesting Full under a conflicting native preset returns an error.
+    pub fn compile_with_mode<C: ContextObject>(
+        executable: &Executable<C>,
+        mode: TrjittCompileMode,
+    ) -> Result<Self, EbpfError> {
+        if mode != TrjittCompileMode::Full
+            && (lib().compile_mode.is_none() || lib().active_preset.is_none())
+        {
+            return Err(UNSUPPORTED_MODE);
+        }
+        Self::compile_host(executable, Some(mode))
     }
 
     /// Explicitly prepare `executable` for direct execution through formal Lean
@@ -774,15 +1089,16 @@ impl TrjittJitProgram {
     pub fn compile_semantics<C: ContextObject>(
         executable: &Executable<C>,
     ) -> Result<Self, EbpfError> {
-        Self::compile_with_flags(executable, HOST_FLAG_EXEC_SEMANTICS)
+        Self::compile_host(executable, None)
     }
 
-    fn compile_with_flags<C: ContextObject>(
+    fn compile_host<C: ContextObject>(
         executable: &Executable<C>,
-        flags: u32,
+        mode: Option<TrjittCompileMode>,
     ) -> Result<Self, EbpfError> {
         let lib = lib();
-        let is_semantics = (flags & HOST_FLAG_EXEC_SEMANTICS) != 0;
+        let flags = mode.map_or(HOST_FLAG_EXEC_SEMANTICS, TrjittCompileMode::host_flags);
+        let is_semantics = mode.is_none();
         if is_semantics && lib.exec_semantics.is_none() {
             panic!(
                 "SBPF_JIT_BACKEND=trjitt-sem requires `trjitt_host_exec_semantics` in TRJITT_LIB \
@@ -850,26 +1166,73 @@ impl TrjittJitProgram {
         let code_ptr = unsafe { (lib.code_ptr)(prog) };
         // SAFETY: this handle owns its immutable mapping until Drop. Older libraries
         // and programs prepared for the interpreter use their checked entry points.
-        let fn_ptr = if is_semantics {
+        let entry = if is_semantics || mode == Some(TrjittCompileMode::Tiered) {
             None
         } else {
             lib.get_entry.and_then(|get| unsafe { get(prog) })
         };
-        Ok(Self {
-            prog,
-            fn_ptr,
+        let program = Self {
+            handle: Handle::Host { prog, entry },
             code_ptr,
             code_len,
-            is_semantics,
-        })
+            mode,
+            inline_mem: inline_mem_for(executable),
+        };
+        if let Some(requested) = mode {
+            let expected = if requested == TrjittCompileMode::Tiered {
+                TrjittCompileMode::Quick
+            } else {
+                requested
+            };
+            if program.active_preset() != Some(expected) {
+                return Err(EbpfError::TrjittConfig(
+                    "host preset mismatch, check TRJITT_OPT_PRESET",
+                ));
+            }
+        }
+        Ok(program)
     }
 
-    /// Length of the emitted host machine code in bytes.
+    /// Configured native mode, or None for formal execution.
+    pub fn compile_mode(&self) -> Option<TrjittCompileMode> {
+        self.mode
+    }
+
+    /// Currently executing preset. Returns None for formal execution or if the
+    /// library cannot report a tiered ELF's active mapping.
+    pub fn active_preset(&self) -> Option<TrjittCompileMode> {
+        use TrjittCompileMode::*;
+        let mode = self.mode?;
+        // SAFETY: the shared borrow keeps both the handle and its initial code live.
+        unsafe {
+            match self.handle {
+                Handle::Host { prog, .. } => match lib().active_preset {
+                    Some(active) => match active(prog) {
+                        0 => Some(Full),
+                        n if n == HOST_FLAG_QUICK as i32 => Some(Quick),
+                        _ => None,
+                    },
+                    None => Some(mode),
+                },
+                Handle::Elf { prog, .. } if mode == Tiered => {
+                    let current = lib().elf_code?(prog, &mut 0);
+                    Some(if current == self.code_ptr {
+                        Quick
+                    } else {
+                        Full
+                    })
+                }
+                Handle::Elf { .. } => Some(mode),
+            }
+        }
+    }
+
+    /// Initial machine code length in bytes, stable across tier promotion.
     pub fn machine_code_length(&self) -> usize {
         self.code_len
     }
 
-    /// Read-only slice of the emitted host machine code bytes.
+    /// Initial machine code, empty when an older ELF ABI lacks the snapshot accessor.
     pub fn machine_code_bytes(&self) -> &[u8] {
         if self.code_ptr.is_null() || self.code_len == 0 {
             &[]
@@ -879,7 +1242,7 @@ impl TrjittJitProgram {
         }
     }
 
-    /// Bytes of host machine code retained by this program.
+    /// Initial code size. A promoted program may also retain a second mapping.
     pub fn mem_size(&self) -> usize {
         self.code_len
     }
@@ -942,42 +1305,67 @@ impl TrjittJitProgram {
         let mut state = TrampolineState {
             vm,
             lower_rodata,
-            native: !self.is_semantics,
+            native: self.mode.is_some(),
             mapping_version,
+            elf: matches!(self.handle, Handle::Elf { .. }),
             ext_regions: ExtRegionsBuf::<N>::new(),
             pending: None,
         };
-        if (state.native
-            && !below_la48((&raw const ctx).cast(), std::mem::size_of_val(&ctx) as u64))
-            || fill_regions(
-                &mut ctx,
+        let mut invocation = Invocation {
+            ctx,
+            state: std::ptr::null_mut(),
+        };
+        let ctx = &mut invocation.ctx;
+        if state.native
+            && !below_la48(
+                std::ptr::from_ref(ctx).cast(),
+                std::mem::size_of_val(ctx) as u64,
+            )
+        {
+            panic!("trjitt backend: context lies outside the 47-bit range");
+        }
+        let mapping = state.vm.memory();
+        let canonical =
+            N == 5 && fill_canonical(ctx, mapping.get_regions(), lower_rodata, state.native);
+        if !canonical
+            && fill_regions(
+                ctx,
                 &mut state.ext_regions,
-                state.vm.memory(),
-                state.lower_rodata,
+                mapping,
+                lower_rodata,
                 state.native,
             )
             .is_none()
         {
-            panic!("trjitt backend: a guest region or the context lies outside the 47-bit range");
+            panic!("trjitt backend: a guest region lies outside the 47-bit range");
         }
-        ctx.user_data = (&raw mut state).cast::<c_void>();
-        // SAFETY: `ctx` points at live host buffers of the mapping and `state.ext_regions` for
-        // the entire native/semantics call; the trampoline only runs while `state` is alive.
+        if canonical && state.native {
+            if let Some(enable) = self.inline_mem {
+                // SAFETY: canonical flat context, fallback installed, user_data unused.
+                // A rejected opt-in leaves normal syscall dispatch in place.
+                unsafe { enable(ctx) };
+            }
+        }
+        invocation.state = (&raw mut state).cast();
+        let ptr = (&raw mut invocation).cast::<TrjittNativeCtx>();
+        // SAFETY: invocation and the mapping outlive the synchronous call. All
+        // native ranges are checked initially and after every mapping change.
         let rc = unsafe {
-            if let Some(entry) = self.fn_ptr {
-                // The fresh context has zero exit/fault fields. All native ranges were
-                // validated at construction and are revalidated on each mapping change.
-                entry(&mut ctx);
-                i64::from(ctx.exit_code)
-            } else if self.is_semantics {
-                let exec_sem = lib()
-                    .exec_semantics
-                    .expect("trjitt-sem: exec_semantics verified at compile time");
-                exec_sem(self.prog, &mut ctx)
-            } else {
-                (lib().exec)(self.prog, &mut ctx)
+            match self.handle {
+                Handle::Host {
+                    entry: Some(entry), ..
+                } => {
+                    entry(ptr);
+                    i64::from(invocation.ctx.exit_code)
+                }
+                Handle::Host { prog, .. } if self.mode.is_none() => {
+                    (lib().exec_semantics.expect("checked at compile time"))(prog, ptr)
+                }
+                Handle::Host { prog, .. } => (lib().exec)(prog, ptr),
+                Handle::Elf { prog, exec, .. } => exec(prog, ptr),
             }
         };
+        let ctx = invocation.ctx;
         let TrampolineState { vm, pending, .. } = state;
         if rc == -10 {
             panic!("trjitt backend: a guest region or the context lies outside the 47-bit range");
@@ -1050,6 +1438,39 @@ impl TrjittJitProgram {
 mod tests {
     use super::*;
     use crate::vm::Config;
+
+    #[test]
+    fn preset_selection_and_abi_values() {
+        use TrjittCompileMode::*;
+        let config = Config::default();
+        assert_eq!(config.trjitt_compile_mode, Full);
+        assert!(!config.trjitt_inline_mem);
+        assert_eq!(
+            Quick
+                .configured(Err(&std::env::VarError::NotPresent))
+                .unwrap(),
+            Quick
+        );
+        for (name, mode, abi, flags) in [
+            ("full", Full, 0, 0),
+            ("quick", Quick, 2, 2),
+            ("tiered", Tiered, 3, 4),
+            ("auto", Tiered, 3, 4),
+        ] {
+            assert_eq!(Quick.configured(Ok(name)).unwrap(), mode);
+            assert_eq!(mode as u32, abi);
+            assert_eq!(mode.host_flags(), flags);
+        }
+        assert!(Full.configured(Ok("unknown")).is_err());
+    }
+
+    #[test]
+    fn empty_batch_needs_no_library() {
+        let loader = Arc::new(
+            BuiltinProgram::<crate::test_utils::TestContextObject>::new_loader(Config::default()),
+        );
+        assert!(compile_trjitt_batch(&[], loader).unwrap().is_empty());
+    }
 
     fn zeroed_ctx() -> TrjittNativeCtx {
         TrjittNativeCtx {
