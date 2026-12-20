@@ -11,7 +11,7 @@ use solana_sbpf::{
     test_utils::TestContextObject,
     trjitt_jit::{
         compile_trjitt_batch,
-        TrjittCompileMode::{self, Full, Quick, Tiered},
+        TrjittCompileMode::{self, Compact, Full, Lazy, Quick, Tiered},
     },
     verifier::RequisiteVerifier,
     vm::{Config, EbpfVm, ExecutionMode},
@@ -58,7 +58,11 @@ fn check(exe: &Exe, mode: TrjittCompileMode, value: u64) {
     let jit = exe.get_compiled_program().unwrap();
     let program = jit.as_trjitt().unwrap();
     assert_eq!(program.compile_mode(), Some(mode));
-    assert!(program.machine_code_length() > 0);
+    if mode == Lazy && cfg!(target_arch = "x86_64") {
+        assert_eq!(program.machine_code_length(), 0);
+    } else {
+        assert!(program.machine_code_length() > 0);
+    }
     let mut first = None;
     for call in 1..=10 {
         let (cu, result) = run(exe, &mut [1], false);
@@ -67,9 +71,11 @@ fn check(exe: &Exe, mode: TrjittCompileMode, value: u64) {
         let expected = match mode {
             Tiered if call < 8 => Quick,
             Tiered => Full,
+            Lazy | Compact if !cfg!(target_arch = "x86_64") => Full,
             other => other,
         };
         assert_eq!(program.active_preset(), Some(expected), "call {}", call);
+        assert!(program.machine_code_length() > 0);
     }
 }
 
@@ -83,7 +89,7 @@ fn trjitt_registry_modes() {
     let exe = Exe::from_elf(CALL, loader).unwrap();
     exe.jit_compile_trjitt().unwrap();
     check(&exe, Tiered, 3);
-    for mode in [Quick, Full] {
+    for mode in [Quick, Full, Compact, Lazy] {
         exe.jit_compile_trjitt_with_mode(mode).unwrap();
         check(&exe, mode, 3);
     }
@@ -93,7 +99,7 @@ fn trjitt_registry_modes() {
 #[ignore = "requires mode-aware trjitt with ELF code snapshots"]
 fn trjitt_elf_modes_and_batch() {
     let loader = Arc::new(BuiltinProgram::new_loader(Config::default()));
-    for mode in [Full, Quick, Tiered] {
+    for mode in [Full, Quick, Tiered, Compact, Lazy] {
         check(
             &Exe::from_elf_trjitt(RO, loader.clone(), mode).unwrap(),
             mode,
@@ -107,11 +113,13 @@ fn trjitt_elf_modes_and_batch() {
         (RO, Tiered),
         (CALL, Full),
         (legacy, Quick),
+        (RO, Compact),
+        (CALL, Lazy),
     ];
     let batch = compile_trjitt_batch(&items, loader.clone()).unwrap();
     assert_eq!(batch.len(), items.len());
     assert!(matches!(batch[1], Err(EbpfError::TrjittCompile(-1))));
-    for (i, expected) in [(0, 3), (2, 42), (3, 3), (4, 42)] {
+    for (i, expected) in [(0, 3), (2, 42), (3, 3), (4, 42), (5, 42), (6, 3)] {
         check(batch[i].as_ref().unwrap(), items[i].1, expected);
     }
     let singleton = compile_trjitt_batch(&[(CALL, Tiered)], loader).unwrap();

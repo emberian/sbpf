@@ -75,6 +75,8 @@ const EXT_REGION_COW: u32 = 1 << 1;
 const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
 const HOST_FLAG_QUICK: u32 = 1 << 1;
 const HOST_FLAG_TIERED: u32 = 1 << 2;
+const HOST_FLAG_LAZY: u32 = 1 << 3;
+const HOST_FLAG_COMPACT: u32 = 1 << 4;
 
 /// Native compilation policy. Discriminants are LEAN_SVM_MODE_* from lean_svm_jit.h.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,21 +85,31 @@ pub enum TrjittCompileMode {
     /// Optimize fully before the first execution.
     #[default]
     Full = 0,
+    /// Verify at load and emit native x86-64 functions on demand on first entry.
+    Lazy = 1,
     /// Compile quickly and retain the initial mapping.
     Quick = 2,
     /// Start quick and attempt synchronous full compilation on invocation eight.
     Tiered = 3,
+    /// Emit compact whole-text native code at load with shared runtime helpers.
+    Compact = 4,
 }
 
 impl TrjittCompileMode {
+    /// Alias matching `LEAN_SVM_MODE_ON_THE_FLY` (`1`).
+    #[allow(non_upper_case_globals)]
+    pub const OnTheFly: Self = Self::Lazy;
+
     fn configured(self, preset: Result<&str, &std::env::VarError>) -> Result<Self, EbpfError> {
         match preset {
             Err(std::env::VarError::NotPresent) => Ok(self),
             Ok("full") => Ok(Self::Full),
+            Ok("lazy" | "on_the_fly" | "on-the-fly" | "otf") => Ok(Self::Lazy),
             Ok("quick") => Ok(Self::Quick),
             Ok("tiered" | "auto") => Ok(Self::Tiered),
+            Ok("compact") => Ok(Self::Compact),
             _ => Err(EbpfError::TrjittConfig(
-                "expected TRJITT_OPT_PRESET=full, quick, tiered or auto",
+                "expected TRJITT_OPT_PRESET=full, lazy, on-the-fly, on_the_fly, quick, tiered, auto or compact",
             )),
         }
     }
@@ -105,8 +117,10 @@ impl TrjittCompileMode {
     fn host_flags(self) -> u32 {
         match self {
             Self::Full => 0,
+            Self::Lazy => HOST_FLAG_LAZY,
             Self::Quick => HOST_FLAG_QUICK,
             Self::Tiered => HOST_FLAG_TIERED,
+            Self::Compact => HOST_FLAG_COMPACT,
         }
     }
 }
@@ -502,7 +516,13 @@ impl LeanSvmJitBatchResult {
         // SAFETY: the initial mapping is retained even after promotion.
         let code_ptr = unsafe {
             if let Some(code) = lib.elf_code {
-                code(self.program, &mut len)
+                let p = code(self.program, &mut len);
+                if p.is_null() {
+                    if let Some(code_len) = lib.elf_code_len {
+                        len = code_len(self.program);
+                    }
+                }
+                p
             } else {
                 if let Some(code_len) = lib.elf_code_len {
                     len = code_len(self.program);
@@ -1179,10 +1199,14 @@ impl TrjittJitProgram {
             inline_mem: inline_mem_for(executable),
         };
         if let Some(requested) = mode {
-            let expected = if requested == TrjittCompileMode::Tiered {
-                TrjittCompileMode::Quick
-            } else {
-                requested
+            let expected = match requested {
+                TrjittCompileMode::Tiered => TrjittCompileMode::Quick,
+                TrjittCompileMode::Lazy | TrjittCompileMode::Compact
+                    if !cfg!(target_arch = "x86_64") =>
+                {
+                    TrjittCompileMode::Full
+                }
+                other => other,
             };
             if program.active_preset() != Some(expected) {
                 return Err(EbpfError::TrjittConfig(
@@ -1210,6 +1234,8 @@ impl TrjittJitProgram {
                     Some(active) => match active(prog) {
                         0 => Some(Full),
                         n if n == HOST_FLAG_QUICK as i32 => Some(Quick),
+                        n if n == HOST_FLAG_LAZY as i32 => Some(Lazy),
+                        n if n == HOST_FLAG_COMPACT as i32 => Some(Compact),
                         _ => None,
                     },
                     None => Some(mode),
@@ -1227,9 +1253,22 @@ impl TrjittJitProgram {
         }
     }
 
-    /// Initial machine code length in bytes, stable across tier promotion.
+    /// Active machine code length in bytes (`Lazy` and `Compact` handles query
+    /// live active code bytes via `lean_svm_jit_program_code_len` / `trjitt_host_code_len`).
     pub fn machine_code_length(&self) -> usize {
-        self.code_len
+        if !matches!(
+            self.mode,
+            Some(TrjittCompileMode::Lazy | TrjittCompileMode::Compact)
+        ) || !self.code_ptr.is_null()
+        {
+            return self.code_len;
+        }
+        match self.handle {
+            Handle::Elf { prog, .. } => unsafe {
+                lib().elf_code_len.map_or(self.code_len, |f| f(prog) as usize)
+            },
+            Handle::Host { prog, .. } => unsafe { (lib().code_len)(prog) as usize },
+        }
     }
 
     /// Initial machine code, empty when an older ELF ABI lacks the snapshot accessor.
@@ -1453,9 +1492,13 @@ mod tests {
         );
         for (name, mode, abi, flags) in [
             ("full", Full, 0, 0),
+            ("lazy", Lazy, 1, 8),
+            ("on-the-fly", Lazy, 1, 8),
+            ("on_the_fly", TrjittCompileMode::OnTheFly, 1, 8),
             ("quick", Quick, 2, 2),
             ("tiered", Tiered, 3, 4),
             ("auto", Tiered, 3, 4),
+            ("compact", Compact, 4, 16),
         ] {
             assert_eq!(Quick.configured(Ok(name)).unwrap(), mode);
             assert_eq!(mode as u32, abi);
